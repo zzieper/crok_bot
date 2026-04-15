@@ -18,6 +18,9 @@ Rules implemented:
 import tkinter as tk
 from tkinter import ttk
 import math
+import threading
+
+from crok_bot import CrokinoleAI, BoardState
 
 # ── Board geometry (all in canvas pixels) ────────────────────────────
 CANVAS_SIZE = 700
@@ -96,6 +99,10 @@ class CrokinoleGame:
         self.animating = False
         self.shot_disc = None
         self.game_over = False
+
+        # AI
+        self.ai = CrokinoleAI(player=2, risk_aversion=0.5, robustness_samples=16)
+        self.p2_ai_enabled = False
 
         self._build_ui()
         self._draw()
@@ -203,18 +210,35 @@ class CrokinoleGame:
         tk.Button(ctrl, text="New Game", font=("Arial", 10),
                   command=self._reset_game).pack()
 
-        self.status_lbl = label(ctrl, "", font=("Arial", 10), wraplength=200,
-                                justify=tk.CENTER, fg="#ffdd66")
-        self.status_lbl.pack(pady=10)
+        # ── AI controls ──
+        ai_frame = tk.Frame(ctrl, bg="#2b2b2b")
+        ai_frame.pack(pady=(8, 0))
+
+        self.ai_suggest_btn = tk.Button(
+            ai_frame, text="AI Suggest", font=("Arial", 10, "bold"),
+            bg="#2266aa", fg="white", activebackground="#3388cc",
+            command=self._ai_suggest)
+        self.ai_suggest_btn.pack(side=tk.LEFT, padx=2)
+
+        self.ai_toggle_var = tk.BooleanVar(value=False)
+        self.ai_toggle_btn = tk.Checkbutton(
+            ai_frame, text="P2 = AI", font=("Arial", 10),
+            variable=self.ai_toggle_var, bg="#2b2b2b", fg="white",
+            selectcolor="#444", activebackground="#2b2b2b",
+            activeforeground="white", command=self._toggle_ai)
+        self.ai_toggle_btn.pack(side=tk.LEFT, padx=6)
+
+        self.status_lbl = label(ctrl, "", font=("Arial", 9), wraplength=210,
+                                justify=tk.LEFT, fg="#ffdd66")
+        self.status_lbl.pack(pady=8)
 
         # Scoring legend
         label(ctrl, "── Scoring Zones ──", font=("Arial", 9, "bold"),
-              fg="#aaa").pack(pady=(6, 2))
-        label(ctrl, "Center hole  = 20 pts (removed)", font=("Arial", 9),
+              fg="#aaa").pack(pady=(4, 2))
+        label(ctrl, "Center hole = 20  |  Inner = 15", font=("Arial", 8),
               fg="#aaa").pack()
-        label(ctrl, "Inner ring     = 15 pts", font=("Arial", 9), fg="#aaa").pack()
-        label(ctrl, "Middle ring   = 10 pts", font=("Arial", 9), fg="#aaa").pack()
-        label(ctrl, "Outer ring     =  5 pts", font=("Arial", 9), fg="#aaa").pack()
+        label(ctrl, "Middle = 10  |  Outer = 5", font=("Arial", 8),
+              fg="#aaa").pack()
 
         # ── Vertical Power slider (right column) ──
         label(power_frame, "P\nO\nW\nE\nR", font=("Arial", 11, "bold")).pack(
@@ -233,6 +257,65 @@ class CrokinoleGame:
         self.pos_disp.config(text=f"{self.pos_var.get():.0f}")
         if not self.animating:
             self._draw()
+
+    # ── AI ────────────────────────────────────────────────────────────
+    def _toggle_ai(self):
+        self.p2_ai_enabled = self.ai_toggle_var.get()
+        if self.p2_ai_enabled and self.current_player == 2 and not self.animating:
+            self._ai_take_turn()
+
+    def _ai_suggest(self):
+        """Run AI analysis in a background thread and display the suggestion."""
+        if self.animating or self.game_over:
+            return
+        self.ai_suggest_btn.config(state=tk.DISABLED)
+        self.status_lbl.config(text="AI thinking...")
+
+        board = BoardState.from_game(self)
+
+        def _run():
+            ai = CrokinoleAI(player=board.current_player,
+                             risk_aversion=0.5, robustness_samples=16)
+            plan = ai.choose_shot(board)
+            self.root.after(0, lambda: self._apply_ai_suggestion(plan))
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _apply_ai_suggestion(self, plan):
+        """Apply AI suggestion to the UI controls (but don't shoot)."""
+        self.pos_var.set(plan.shot.position)
+        self.angle_var.set(plan.shot.angle)
+        self.power_var.set(plan.shot.power)
+        self.status_lbl.config(text=plan.explanation)
+        self.ai_suggest_btn.config(state=tk.NORMAL)
+        self._draw()
+
+    def _ai_take_turn(self):
+        """AI automatically takes its turn (for P2 AI mode)."""
+        if self.animating or self.game_over:
+            return
+        if self.discs_remaining[self.current_player] <= 0:
+            return
+        self.status_lbl.config(text="AI thinking...")
+        self.shoot_btn.config(state=tk.DISABLED)
+
+        board = BoardState.from_game(self)
+
+        def _run():
+            plan = self.ai.choose_shot(board)
+            self.root.after(0, lambda: self._ai_execute(plan))
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _ai_execute(self, plan):
+        """Apply AI shot and fire after a brief delay."""
+        self.pos_var.set(plan.shot.position)
+        self.angle_var.set(plan.shot.angle)
+        self.power_var.set(plan.shot.power)
+        self.status_lbl.config(text=plan.explanation)
+        self._draw()
+        # Brief delay so the human can see the AI's setup
+        self.root.after(800, self._shoot)
 
     # ── Drawing ───────────────────────────────────────────────────────
     def _draw(self):
@@ -616,6 +699,10 @@ class CrokinoleGame:
         self.shoot_btn.config(state=tk.NORMAL)
         self._draw()
 
+        # If P2 is AI-controlled, auto-play
+        if self.p2_ai_enabled and self.current_player == 2:
+            self.root.after(400, self._ai_take_turn)
+
     def _update_labels(self):
         self.discs_lbl.config(
             text=f"Discs left — P1: {self.discs_remaining[1]}  "
@@ -694,6 +781,9 @@ class CrokinoleGame:
                                     f"Player {self.current_player} shoots first.")
         self._update_labels()
         self._draw()
+
+        if self.p2_ai_enabled and self.current_player == 2:
+            self.root.after(400, self._ai_take_turn)
 
     # ── Full game reset ───────────────────────────────────────────────
     def _reset_game(self):
